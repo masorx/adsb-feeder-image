@@ -1,10 +1,13 @@
 import re
 import shlex
 import subprocess
+import threading
+import time
 from typing import Any, Optional
 
 from flask import flash
 
+from .opensky_serial import SerialRequestError, request_serial
 from .paths import ADSB_BASE_DIR, ADSB_RB_DIR
 from .system import System
 from .util import is_email, make_int, print_err, report_issue
@@ -467,6 +470,12 @@ class RadarBox(Aggregator):
 class OpenSky(Aggregator):
     """OpenSky Network aggregator integration."""
 
+    # One request at a time, and a request that had to wait (double click, reload) reuses the
+    # serial the other one just got instead of asking for a second one.
+    _serial_lock = threading.Lock()
+    _recent_serials: dict[tuple[int, str], tuple[str, float]] = {}
+    REUSE_WINDOW = 180.0
+
     def __init__(self, system: System) -> None:
         super().__init__(
             name="OpenSky Network",
@@ -481,43 +490,19 @@ class OpenSky(Aggregator):
             print_err(f"Invalid OpenSky username format: {user}")
             flash("Invalid OpenSky username")
             return None
-
-        # we know that the container Env is always a string
-        docker_image = self._d.env_by_tags(["opensky", "container"]).valuestr
-
-        if not self._download_docker_container(docker_image):
-            report_issue("failed to download the OpenSky docker image")
+        start = time.monotonic()
+        try:
+            serial = request_serial(user, self.lat, self.lon, self.alt)
+        except ValueError as exc:
+            print_err(f"OpenSky: {exc}")
+            flash(f"OpenSky: {exc}")
             return None
-
-        # Sanitize all inputs, just in case...
-        safe_lat = shlex.quote(str(self.lat))
-        safe_lon = shlex.quote(str(self.lon))
-        safe_alt = shlex.quote(str(self.alt))
-        safe_user = shlex.quote(user)
-        safe_docker_image = shlex.quote(docker_image)
-
-        cmdline = (
-            f"--rm -i --network adsb_im_bridge -e BEASTHOST=ultrafeeder -e LAT={safe_lat} "
-            f"-e LONG={safe_lon} -e ALT={safe_alt} -e OPENSKY_USERNAME={safe_user} {safe_docker_image}"
-        )
-        output = self._docker_run_with_timeout(cmdline, 60.0)
-        serial_match = re.search("Got a new serial number: ([-a-zA-Z0-9]*)", output)
-        if not serial_match:
-            print_err(f"couldn't find a serial number in the container output: {output}")
-            flash("OpenSky: couldn't find a serial number in server response")
+        except (OSError, SerialRequestError) as exc:
+            print_err(f"OpenSky: serial request failed after {time.monotonic() - start:.1f} s: {exc!r}")
+            flash(f"OpenSky: could not get a serial number from the OpenSky server ({exc or type(exc).__name__})")
             return None
-
-        serial = serial_match.group(1)
-        # new opensky serial numbers all start with a dash and are purely decimal numbers
-        # apparently somehow (i'd guess their server but who knows) users are getting base64 serial
-        # numbers which don't work
-        # enforce format to avoid issues
-        if not re.match("-[0-9]*", serial):
-            print_err(f"serial number in container output is invalid: {output}")
-            flash("OpenSky: got an invalid serial number, please try again or report this error")
-            return None
-
-        return serial
+        print_err(f"OpenSky: got serial {serial} for {user} in {time.monotonic() - start:.1f} s")
+        return str(serial)
 
     def _activate(self, user_input: str, idx: int = 0) -> bool:
         self._idx = make_int(idx)
@@ -529,10 +514,17 @@ class OpenSky(Aggregator):
         serial_value: Optional[str] = serial
         if not serial:
             print_err(f"need to request serial for OpenSky")
-            serial_value = self._request_fr_serial(user)
-            if not serial_value:
-                print_err("failed to get OpenSky serial")
-                return False
+            with self._serial_lock:
+                recent = self._recent_serials.get((self._idx, user))
+                if recent and time.monotonic() - recent[1] < self.REUSE_WINDOW:
+                    print_err(f"OpenSky: reusing serial {recent[0]} requested moments ago for {user}")
+                    serial_value = recent[0]
+                else:
+                    serial_value = self._request_fr_serial(user)
+                    if not serial_value:
+                        print_err("failed to get OpenSky serial")
+                        return False
+                    self._recent_serials[(self._idx, user)] = (serial_value, time.monotonic())
         self._d.env_by_tags(self.tags + ["user"]).list_set(idx, user)
         self._d.env_by_tags(self.tags + ["key"]).list_set(idx, serial_value)
         self._d.env_by_tags(self.tags + ["is_enabled"]).list_set(idx, True)
